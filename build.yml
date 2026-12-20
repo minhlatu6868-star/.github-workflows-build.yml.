@@ -1,0 +1,453 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Tạo project từ workflow này
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DouyinDL"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.douyindl"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.douyindl"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:label="Tải Douyin"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                      <!-- Nhận link khi bấm Chia sẻ từ app Douyin -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/douyindl
+          cat > app/src/main/java/com/example/douyindl/MainActivity.kt <<'EOF'
+          package com.example.douyindl
+
+          import android.app.Activity
+          import android.content.ClipboardManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URI
+          import java.net.URL
+          import java.util.concurrent.Executors
+
+          class MainActivity : Activity() {
+
+              private lateinit var input: EditText
+              private lateinit var status: TextView
+              private lateinit var bar: ProgressBar
+              private lateinit var goBtn: Button
+
+              private val pool = Executors.newSingleThreadExecutor()
+              @Volatile private var busy = false
+
+              private val ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) " +
+                  "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+
+              data class Info(val url: String, val title: String)
+
+              // ---------- UI ----------
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val d = resources.displayMetrics.density
+                  val pad = (20 * d).toInt()
+                  val gap = (12 * d).toInt()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                      setBackgroundColor(Color.parseColor("#0F0F14"))
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "Tải video Douyin\n(không watermark)"
+                      textSize = 22f
+                      setTextColor(Color.WHITE)
+                      setTypeface(null, Typeface.BOLD)
+                  }
+
+                  input = EditText(this).apply {
+                      hint = "Dán link hoặc đoạn chia sẻ từ Douyin..."
+                      setHintTextColor(Color.GRAY)
+                      setTextColor(Color.WHITE)
+                      minLines = 3
+                      gravity = Gravity.TOP
+                      setBackgroundColor(Color.parseColor("#1A1A22"))
+                      setPadding(gap, gap, gap, gap)
+                  }
+
+                  val pasteBtn = Button(this).apply {
+                      text = "Dán từ bộ nhớ tạm"
+                      setOnClickListener {
+                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          val t = cm.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)
+                          if (!t.isNullOrBlank()) input.setText(t)
+                      }
+                  }
+
+                  goBtn = Button(this).apply {
+                      text = "Tải video"
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#FE2C55"))
+                      setOnClickListener { start() }
+                  }
+
+                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      visibility = View.GONE
+                  }
+
+                  status = TextView(this).apply {
+                      setTextColor(Color.parseColor("#FFB4C0"))
+                      textSize = 15f
+                  }
+
+                  fun lp(top: Int) = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { topMargin = top }
+
+                  root.addView(title, lp(0))
+                  root.addView(input, lp(gap * 2))
+                  root.addView(pasteBtn, lp(gap / 2))
+                  root.addView(goBtn, lp(gap / 2))
+                  root.addView(bar, lp(gap))
+                  root.addView(status, lp(gap))
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#0F0F14"))
+                      isFillViewport = true
+                      addView(root)
+                  })
+
+                  handleIntent(intent)
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  handleIntent(intent)
+              }
+
+              private fun handleIntent(i: Intent?) {
+                  if (i?.action == Intent.ACTION_SEND && i.type == "text/plain") {
+                      val t = i.getStringExtra(Intent.EXTRA_TEXT)
+                      if (!t.isNullOrBlank()) {
+                          input.setText(t)
+                          start()
+                      }
+                  }
+              }
+
+              private fun post(msg: String, pct: Int) = runOnUiThread {
+                  status.text = msg
+                  if (pct < 0) {
+                      bar.visibility = View.GONE
+                  } else {
+                      bar.visibility = View.VISIBLE
+                      bar.progress = pct
+                  }
+              }
+
+              // ---------- Luồng chính ----------
+              private fun start() {
+                  if (busy) return
+                  val text = input.text.toString()
+                  busy = true
+                  goBtn.isEnabled = false
+                  pool.execute {
+                      try {
+                          post("Đang lấy thông tin video...", -1)
+                          val info = parse(text)
+                          post("Đang tải: ${info.title}", 0)
+                          download(info)
+                          post("Xong! Video nằm trong thư viện ảnh/video, thư mục Movies/Douyin:\n${info.title}", 100)
+                      } catch (e: Exception) {
+                          post("Lỗi: ${e.message ?: e.javaClass.simpleName}", -1)
+                      } finally {
+                          runOnUiThread {
+                              busy = false
+                              goBtn.isEnabled = true
+                          }
+                      }
+                  }
+              }
+
+              // ---------- HTTP ----------
+              /** GET, tự theo redirect (kể cả http -> https). Trả về kết nối và URL cuối cùng. */
+              private fun open(startUrl: String): Pair<HttpURLConnection, String> {
+                  var url = startUrl
+                  for (hop in 0..7) {
+                      val c = (URL(url).openConnection() as HttpURLConnection).apply {
+                          instanceFollowRedirects = false
+                          connectTimeout = 15000
+                          readTimeout = 30000
+                          setRequestProperty("User-Agent", ua)
+                      }
+                      val code = c.responseCode
+                      if (code in 300..399) {
+                          val loc = c.getHeaderField("Location") ?: throw Exception("Redirect thiếu Location")
+                          c.disconnect()
+                          url = URI(url).resolve(loc).toString()
+                          continue
+                      }
+                      return Pair(c, url)
+                  }
+                  throw Exception("Redirect quá nhiều lần")
+              }
+
+              // ---------- Parse ----------
+              private fun parse(text: String): Info {
+                  val m = Regex("https?://[^\\s]+").find(text)
+                      ?: throw Exception("Không thấy link trong nội dung")
+                  val link = m.value.trimEnd(
+                      '.', ',', ';', ':', '!', '?', ')', '"', '\'',
+                      '。', '，', '；', '：', '！', '？', '）'
+                  )
+
+                  val (c0, finalUrl) = open(link)
+                  c0.disconnect()
+
+                  val id = Regex("/video/(\\d+)").find(finalUrl)?.groupValues?.get(1)
+                      ?: Regex("modal_id=(\\d+)").find(finalUrl)?.groupValues?.get(1)
+                      ?: throw Exception("Không lấy được ID video (link có đúng của Douyin không?)")
+
+                  val (c, _) = open("https://www.iesdouyin.com/share/video/$id/")
+                  if (c.responseCode >= 400) {
+                      val code = c.responseCode
+                      c.disconnect()
+                      throw Exception("Không tải được trang video (HTTP $code)")
+                  }
+                  val html = c.inputStream.bufferedReader().use { it.readText() }
+                  c.disconnect()
+
+                  val data = extractJson(html)
+                  val loader = data.optJSONObject("loaderData")
+                      ?: throw Exception("Không tìm thấy dữ liệu video")
+
+                  var found: JSONObject? = null
+                  for (k in loader.keys()) {
+                      val v = loader.optJSONObject(k) ?: continue
+                      val arr = v.optJSONObject("videoInfoRes")?.optJSONArray("item_list")
+                      if (arr != null && arr.length() > 0) {
+                          found = arr.getJSONObject(0)
+                          break
+                      }
+                  }
+                  val item = found ?: throw Exception("Không tìm thấy dữ liệu video")
+
+                  val urls = item.getJSONObject("video")
+                      .getJSONObject("play_addr")
+                      .getJSONArray("url_list")
+                  if (urls.length() == 0) throw Exception("Không có link video")
+                  val url = urls.getString(0).replace("playwm", "play")
+
+                  val title = item.optString("desc")
+                      .replace(Regex("[\\u0000-\\u001f\\\\/:*?\"<>|]"), "")
+                      .trim()
+                      .take(60)
+                      .ifEmpty { id }
+
+                  return Info(url, title)
+              }
+
+              /** Lấy object JSON sau window._ROUTER_DATA bằng cách đếm ngoặc (có xử lý chuỗi). */
+              private fun extractJson(html: String): JSONObject {
+                  val idx = html.indexOf("window._ROUTER_DATA")
+                  if (idx < 0) throw Exception("Không tìm thấy dữ liệu (Douyin có thể đã đổi cấu trúc)")
+                  val start = html.indexOf('{', idx)
+                  if (start < 0) throw Exception("Dữ liệu video không hợp lệ")
+
+                  var depth = 0
+                  var inStr = false
+                  var esc = false
+                  for (i in start until html.length) {
+                      val ch = html[i]
+                      if (inStr) {
+                          if (esc) esc = false
+                          else if (ch == '\\') esc = true
+                          else if (ch == '"') inStr = false
+                      } else {
+                          when (ch) {
+                              '"' -> inStr = true
+                              '{' -> depth++
+                              '}' -> {
+                                  depth--
+                                  if (depth == 0) return JSONObject(html.substring(start, i + 1))
+                              }
+                          }
+                      }
+                  }
+                  throw Exception("Dữ liệu video bị cắt giữa chừng")
+              }
+
+              // ---------- Tải về ----------
+              private fun download(info: Info) {
+                  val (c, _) = open(info.url)
+                  if (c.responseCode != 200) {
+                      val code = c.responseCode
+                      c.disconnect()
+                      throw Exception("Server trả về HTTP $code")
+                  }
+                  val total = c.contentLengthLong
+
+                  val values = ContentValues().apply {
+                      put(MediaStore.Video.Media.DISPLAY_NAME, "${info.title}.mp4")
+                      put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                      put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Douyin")
+                      put(MediaStore.Video.Media.IS_PENDING, 1)
+                  }
+                  val resolver = contentResolver
+                  val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                      ?: throw Exception("Không tạo được file trong thư viện")
+
+                  try {
+                      val out = resolver.openOutputStream(uri) ?: throw Exception("Không ghi được file")
+                      out.use { o ->
+                          c.inputStream.use { inp ->
+                              val buf = ByteArray(256 * 1024)
+                              var done = 0L
+                              var last = -1
+                              while (true) {
+                                  val n = inp.read(buf)
+                                  if (n < 0) break
+                                  o.write(buf, 0, n)
+                                  done += n
+                                  if (total > 0) {
+                                      val p = (done * 100 / total).toInt()
+                                      if (p != last) {
+                                          last = p
+                                          post("Đang tải: ${info.title}", p)
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      values.clear()
+                      values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                      resolver.update(uri, values, null, null)
+                  } catch (e: Exception) {
+                      resolver.delete(uri, null, null)
+                      throw e
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+          }
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DouyinDL-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
