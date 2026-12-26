@@ -1,0 +1,159 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Tao project Android
+        run: |
+          mkdir -p app/src/main/java/com/cliphunter app/src/main/assets
+          cp index.html app/src/main/assets/
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ClipHunter"
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.cliphunter'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.cliphunter'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="AI Clip Hunter" android:usesCleartextTraffic="true"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/cliphunter/MainActivity.java <<'EOF'
+          package com.cliphunter;
+
+          import android.app.*;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.webkit.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> picker;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  Button server = new Button(this);
+                  server.setText("⚙ Máy chủ");
+                  server.setOnClickListener(v -> askServer());
+                  web = new WebView(this);
+                  root.addView(server);
+                  root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+                  setContentView(root);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = cb;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("video/*");
+                          startActivityForResult(i, 1);
+                          return true;
+                      }
+                  });
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (u.getPath() != null && u.getPath().startsWith("/output/")) download(u);
+                          return true;
+                      }
+                  });
+                  web.setDownloadListener((url, agent, disposition, mime, len) -> download(Uri.parse(url)));
+                  load();
+                  if (saved().isEmpty()) askServer();
+              }
+
+              private String saved() {
+                  return getPreferences(MODE_PRIVATE).getString("server", "");
+              }
+
+              private void load() {
+                  try (InputStream in = getAssets().open("index.html")) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                      String base = saved().isEmpty() ? "https://app.invalid/" : saved();
+                      web.loadDataWithBaseURL(base, new String(out.toByteArray(), StandardCharsets.UTF_8), "text/html", "utf-8", null);
+                  } catch (IOException e) {
+                      Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void askServer() {
+                  EditText input = new EditText(this);
+                  input.setHint("http://192.168.1.10:8000");
+                  input.setText(saved());
+                  new AlertDialog.Builder(this).setTitle("Địa chỉ máy chủ").setView(input)
+                      .setPositiveButton("Lưu", (d, w) -> {
+                          String s = input.getText().toString().trim();
+                          if (!s.isEmpty()) {
+                              if (!s.startsWith("http://") && !s.startsWith("https://")) s = "https://" + s;
+                              if (!s.endsWith("/")) s += "/";
+                          }
+                          getPreferences(MODE_PRIVATE).edit().putString("server", s).apply();
+                          load();
+                      }).setNegativeButton("Huỷ", null).show();
+              }
+
+              private void download(Uri u) {
+                  DownloadManager.Request r = new DownloadManager.Request(u);
+                  r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                  r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, u.getLastPathSegment());
+                  ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(r);
+                  Toast.makeText(this, "Đang tải về thư mục Download", Toast.LENGTH_SHORT).show();
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 1 && picker != null) {
+                      picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+                      picker = null;
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClipHunter-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
